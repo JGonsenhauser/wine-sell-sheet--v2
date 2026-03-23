@@ -1,0 +1,33 @@
+{
+  "tenants": [
+    {
+      "id": "ace_wine_and_spirits",
+      "name": "Ace Wine and Spirits",
+      "logo_filename": "assets/logos/ace_wine/ace_logo.png",
+      "google_sheets_id": "1fHeiC7flwwcXhdO7ezsnj_moSqevMYOhVOBNARCYvq0",
+      "reps": [
+             {
+          "email": "jonathan@acewineandspirits.com",
+          "name": "Jonathan Gonsenhauser",
+          "title": "Sales Representative",
+          "phone": "(305) 570-9693"
+          
+        },
+        {
+          "email": "ellie@acewineandspirits.com",
+          "name": "Eleanor Sexton",
+          "title": "Sales Representative",
+          "phone": "(239) 770-7956"
+          
+        },
+        {
+          "email": "ryan@acewineandspirits.com",
+          "name": "Ryan O'Malley",
+          "title": "Sales Representative",
+          "phone": "(818) 802-0987"
+          
+        }
+      ]
+    }
+  ]
+}

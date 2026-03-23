@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sell Sheet Agent — Dashboard</title>
+  <style>
+    /* ── Reset & base ───────────────────────────────────────────────── */
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f4f5f7;
+      color: #1a1a2e;
+      min-height: 100vh;
+    }
+
+    /* ── Header ─────────────────────────────────────────────────────── */
+    header {
+      background: #1a1a2e;
+      color: #fff;
+      padding: 18px 32px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    header .logo {
+      width: 36px; height: 36px;
+      background: #7b5ea7;
+      border-radius: 8px;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 18px;
+    }
+    header h1 { font-size: 1.15rem; font-weight: 600; letter-spacing: 0.01em; }
+    header .subtitle { font-size: 0.8rem; color: #9ca3af; margin-top: 2px; }
+    header .refresh {
+      margin-left: auto;
+      font-size: 0.78rem;
+      color: #9ca3af;
+    }
+
+    /* ── Layout ──────────────────────────────────────────────────────── */
+    main { max-width: 1400px; margin: 0 auto; padding: 28px 32px; }
+
+    /* ── KPI cards ───────────────────────────────────────────────────── */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 16px;
+      margin-bottom: 32px;
+    }
+    .kpi {
+      background: #fff;
+      border-radius: 12px;
+      padding: 20px 22px;
+      border: 1px solid #e5e7eb;
+      box-shadow: 0 1px 3px rgba(0,0,0,.04);
+    }
+    .kpi .label {
+      font-size: 0.72rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #6b7280;
+      margin-bottom: 8px;
+    }
+    .kpi .value {
+      font-size: 2rem;
+      font-weight: 700;
+      color: #1a1a2e;
+      line-height: 1;
+    }
+    .kpi .value.green  { color: #16a34a; }
+    .kpi .value.red    { color: #dc2626; }
+    .kpi .value.purple { color: #7b5ea7; }
+    .kpi .sub {
+      font-size: 0.72rem;
+      color: #9ca3af;
+      margin-top: 6px;
+    }
+
+    /* ── Table section ───────────────────────────────────────────────── */
+    .section-header {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .section-header h2 {
+      font-size: 1rem;
+      font-weight: 600;
+      color: #1a1a2e;
+    }
+    .section-header .count {
+      font-size: 0.78rem;
+      color: #9ca3af;
+    }
+
+    .table-wrap {
+      background: #fff;
+      border-radius: 12px;
+      border: 1px solid #e5e7eb;
+      box-shadow: 0 1px 3px rgba(0,0,0,.04);
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.82rem;
+    }
+    thead th {
+      background: #f9fafb;
+      color: #6b7280;
+      font-weight: 600;
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      padding: 11px 14px;
+      text-align: left;
+      border-bottom: 1px solid #e5e7eb;
+      white-space: nowrap;
+    }
+    tbody tr { border-bottom: 1px solid #f3f4f6; }
+    tbody tr:last-child { border-bottom: none; }
+    tbody tr:hover { background: #fafafa; }
+    td {
+      padding: 10px 14px;
+      vertical-align: top;
+      color: #374151;
+    }
+    td.mono {
+      font-family: "SFMono-Regular", Consolas, monospace;
+      font-size: 0.75rem;
+      color: #6b7280;
+    }
+
+    /* ── Status badges ───────────────────────────────────────────────── */
+    .badge {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 0.7rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      white-space: nowrap;
+    }
+    .badge-success     { background: #dcfce7; color: #16a34a; }
+    .badge-error       { background: #fee2e2; color: #dc2626; }
+    .badge-unregistered{ background: #fef9c3; color: #a16207; }
+    .badge-empty       { background: #f3f4f6; color: #6b7280; }
+
+    /* ── Sheet-type tags ─────────────────────────────────────────────── */
+    .tag {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 0.68rem;
+      font-weight: 500;
+      background: #ede9fe;
+      color: #6d28d9;
+      white-space: nowrap;
+    }
+
+    /* ── Wine lists ──────────────────────────────────────────────────── */
+    .wine-list { list-style: none; }
+    .wine-list li {
+      font-size: 0.75rem;
+      color: #374151;
+      padding: 1px 0;
+    }
+    .wine-list li.miss {
+      color: #dc2626;
+      text-decoration: line-through;
+    }
+
+    /* ── Error message ───────────────────────────────────────────────── */
+    .err-msg {
+      font-size: 0.72rem;
+      color: #dc2626;
+      font-family: "SFMono-Regular", Consolas, monospace;
+      max-width: 260px;
+      word-break: break-word;
+    }
+
+    /* ── Empty state ─────────────────────────────────────────────────── */
+    .empty {
+      text-align: center;
+      padding: 48px 24px;
+      color: #9ca3af;
+      font-size: 0.88rem;
+    }
+    .empty .icon { font-size: 2.5rem; margin-bottom: 8px; }
+
+    /* ── Footer ──────────────────────────────────────────────────────── */
+    footer {
+      text-align: center;
+      padding: 24px;
+      font-size: 0.72rem;
+      color: #d1d5db;
+    }
+  </style>
+</head>
+<body>
+
+<header>
+  <div class="logo">🍷</div>
+  <div>
+    <h1>Sell Sheet Agent</h1>
+    <div class="subtitle">ACE Wine &amp; Spirits — Pipeline Dashboard</div>
+  </div>
+  <div class="refresh">Auto-refresh: <a href="/dashboard" style="color:#7b5ea7;text-decoration:none;">↻ Reload</a></div>
+</header>
+
+<main>
+
+  <!-- KPI Cards -->
+  <div class="kpi-grid">
+    <div class="kpi">
+      <div class="label">All-time requests</div>
+      <div class="value purple">{{ stats.get('total_all_time', 0) }}</div>
+      <div class="sub">Since first deploy</div>
+    </div>
+    <div class="kpi">
+      <div class="label">This week</div>
+      <div class="value">{{ stats.get('total_this_week', 0) }}</div>
+      <div class="sub">Last 7 days</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Success rate</div>
+      <div class="value {% if stats.get('success_rate_pct', 0) >= 90 %}green{% elif stats.get('success_rate_pct', 0) >= 70 %}{% else %}red{% endif %}">
+        {{ stats.get('success_rate_pct', 0) }}%
+      </div>
+      <div class="sub">This week</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Errors this week</div>
+      <div class="value {% if stats.get('error_count_week', 0) == 0 %}green{% else %}red{% endif %}">
+        {{ stats.get('error_count_week', 0) }}
+      </div>
+      <div class="sub">Pipeline failures</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Avg processing</div>
+      <div class="value">{{ (stats.get('avg_processing_ms', 0) / 1000) | round(1) }}s</div>
+      <div class="sub">Successful requests, this week</div>
+    </div>
+  </div>
+
+  <!-- Requests table -->
+  <div class="section-header">
+    <h2>Recent Requests</h2>
+    <span class="count">Last {{ rows | length }} records</span>
+  </div>
+
+  <div class="table-wrap">
+    {% if rows %}
+    <table>
+      <thead>
+        <tr>
+          <th>Time (UTC)</th>
+          <th>Rep</th>
+          <th>Email</th>
+          <th>Sheet Type</th>
+          <th>Wines Requested</th>
+          <th>Matched</th>
+          <th>Wines Not Found</th>
+          <th>Status</th>
+          <th>Time</th>
+          <th>Error</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <!-- Timestamp -->
+          <td class="mono">{{ row.timestamp[:19].replace('T', ' ') if row.timestamp else '—' }}</td>
+
+          <!-- Rep name -->
+          <td>{{ row.rep_name or '<span style="color:#9ca3af">Unknown</span>' | safe }}</td>
+
+          <!-- Email -->
+          <td class="mono">{{ row.sender_email or '—' }}</td>
+
+          <!-- Sheet type -->
+          <td>
+            {% if row.sheet_type %}
+              <span class="tag">{{ row.sheet_type.replace('_', ' ') }}</span>
+            {% else %}
+              <span style="color:#9ca3af">—</span>
+            {% endif %}
+          </td>
+
+          <!-- Wines requested -->
+          <td>
+            {% if row.wines_requested_list %}
+              <ul class="wine-list">
+                {% for w in row.wines_requested_list %}
+                  <li>{{ w.get('producer','') }} {{ w.get('wine_name','') }}</li>
+                {% endfor %}
+              </ul>
+            {% else %}
+              <span style="color:#9ca3af">—</span>
+            {% endif %}
+          </td>
+
+          <!-- Match count -->
+          <td style="text-align:center; font-weight:600;">
+            {% set total_req = row.wines_requested_list | length %}
+            {% set found = row.wines_found_count %}
+            {% if total_req > 0 %}
+              <span style="color: {% if found == total_req %}#16a34a{% elif found == 0 %}#dc2626{% else %}#d97706{% endif %}">
+                {{ found }}/{{ total_req }}
+              </span>
+            {% else %}
+              <span style="color:#9ca3af">—</span>
+            {% endif %}
+          </td>
+
+          <!-- Wines not found -->
+          <td>
+            {% if row.wines_not_found_list %}
+              <ul class="wine-list">
+                {% for w in row.wines_not_found_list %}
+                  <li class="miss">{{ w.get('producer','') }} {{ w.get('wine_name','') }}</li>
+                {% endfor %}
+              </ul>
+            {% else %}
+              <span style="color:#9ca3af">—</span>
+            {% endif %}
+          </td>
+
+          <!-- Status badge -->
+          <td>
+            {% if row.status == 'success' %}
+              <span class="badge badge-success">Success</span>
+            {% elif row.status == 'error' %}
+              <span class="badge badge-error">Error</span>
+            {% elif row.status == 'unregistered' %}
+              <span class="badge badge-unregistered">Unregistered</span>
+            {% elif row.status == 'empty_request' %}
+              <span class="badge badge-empty">Empty</span>
+            {% else %}
+              <span class="badge badge-empty">{{ row.status or '—' }}</span>
+            {% endif %}
+          </td>
+
+          <!-- Processing time -->
+          <td class="mono" style="text-align:right; white-space:nowrap;">
+            {% if row.processing_ms %}
+              {{ (row.processing_ms / 1000) | round(1) }}s
+            {% else %}
+              —
+            {% endif %}
+          </td>
+
+          <!-- Error message -->
+          <td>
+            {% if row.error_message %}
+              <span class="err-msg" title="{{ row.error_message }}">
+                {{ row.error_message[:80] }}{% if row.error_message | length > 80 %}…{% endif %}
+              </span>
+            {% else %}
+              <span style="color:#9ca3af">—</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <div class="empty">
+      <div class="icon">📭</div>
+      No requests have been logged yet.<br>
+      Send a test email to the agent Gmail address to see data here.
+    </div>
+    {% endif %}
+  </div>
+
+</main>
+
+<footer>Sell Sheet Agent &mdash; ACE Wine &amp; Spirits &mdash; <a href="/health" style="color:#d1d5db;">health</a></footer>
+
+</body>
+</html>
