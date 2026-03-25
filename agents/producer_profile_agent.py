@@ -1,11 +1,13 @@
 """
 Producer Profile Agent — generates a fact-checked 2-3 sentence producer paragraph.
 
-Two-stage LLM approach:
-  Stage 1: Generate a concise paragraph highlighting what makes the producer notable.
+Two-stage LLM approach with confidence gating:
+  Stage 1: Generate a concise paragraph + confidence level. If confidence is "none",
+           stop immediately and return unverified status.
   Stage 2: Fact-check the paragraph; only confident claims survive.
 
-Profiles are cached to assets/logos/{slug}/profile.json and persist indefinitely.
+Profiles are cached to assets/logos/{slug}/profile.json. Unverified results are
+cached with a timestamp and re-checked after UNVERIFIED_TTL_DAYS.
 """
 
 import json
@@ -13,6 +15,7 @@ import logging
 import os
 import re
 import threading
+from datetime import datetime, timedelta
 
 from openai import OpenAI
 
@@ -22,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 _client = None
 _client_lock = threading.Lock()
+
+UNVERIFIED_TTL_DAYS = 7  # re-check unverified producers after this many days
 
 
 def _get_client() -> OpenAI:
@@ -58,11 +63,21 @@ or recognition — into flowing prose. Do NOT use bullet points or lists.
 Be specific and factual — do not fabricate founding years, winemaker names, or awards \
 you are not certain about. Only include details you are highly confident are accurate.
 
-Return ONLY valid JSON: {"paragraph": "Your 2-3 sentence paragraph here."}"""
+CRITICAL: You must also assess your confidence in the information:
+- "high" — you are certain this producer exists and the details are accurate
+- "medium" — you believe this producer exists but are less sure about specific details
+- "none" — you have no verified knowledge of this producer; do NOT guess or fabricate
+
+If your confidence is "none", return: {"paragraph": "", "confidence": "none"}
+Do NOT invent information about producers you don't recognize.
+
+Return ONLY valid JSON: {"paragraph": "...", "confidence": "high|medium|none"}"""
 
 
-def _generate_profile(producer_name: str) -> str:
-    """Stage 1: ask the LLM for a 2-3 sentence paragraph about the producer."""
+def _generate_profile(producer_name: str) -> tuple[str, str]:
+    """Stage 1: ask the LLM for a 2-3 sentence paragraph about the producer.
+    Returns (paragraph, confidence) where confidence is "high", "medium", or "none".
+    """
     client = _get_client()
     response = client.chat.completions.create(
         model=XAI_MODEL,
@@ -75,7 +90,8 @@ def _generate_profile(producer_name: str) -> str:
     )
     data = json.loads(response.choices[0].message.content)
     paragraph = data.get("paragraph", "")
-    return str(paragraph).strip() if paragraph else ""
+    confidence = data.get("confidence", "medium")
+    return (str(paragraph).strip() if paragraph else "", str(confidence).lower())
 
 
 # ── Stage 2: Fact-check ──────────────────────────────────────────────────────
@@ -86,16 +102,22 @@ producer name and a paragraph describing that producer.
 
 Assess whether each claim in the paragraph is factually accurate based on your \
 knowledge. Remove any fabricated details — wrong founding years, incorrect \
-ownership, false awards, or unverifiable claims. Rewrite the paragraph keeping \
-only the claims you are confident are correct. Maintain flowing prose (no bullet \
-points or lists).
+ownership, false awards, wrong country or region, or unverifiable claims. \
+Rewrite the paragraph keeping only the claims you are confident are correct. \
+Maintain flowing prose (no bullet points or lists).
 
-Return ONLY valid JSON: {"verified_paragraph": "..."}
-If nothing is reliable, return {"verified_paragraph": ""}."""
+CRITICAL: If you cannot independently confirm the country, region, or basic \
+identity of this producer, return an empty paragraph with confidence "none". \
+It is far better to return nothing than to pass along incorrect information.
+
+Return ONLY valid JSON: {"verified_paragraph": "...", "confidence": "high|medium|none"}
+If nothing is reliable, return {"verified_paragraph": "", "confidence": "none"}."""
 
 
-def _verify_profile(producer_name: str, paragraph: str) -> str:
-    """Stage 2: fact-check the generated paragraph, keeping only confident claims."""
+def _verify_profile(producer_name: str, paragraph: str) -> tuple[str, str]:
+    """Stage 2: fact-check the generated paragraph, keeping only confident claims.
+    Returns (verified_paragraph, confidence).
+    """
     client = _get_client()
     user_message = (
         f"Producer: {producer_name}\n\n"
@@ -112,21 +134,23 @@ def _verify_profile(producer_name: str, paragraph: str) -> str:
     )
     data = json.loads(response.choices[0].message.content)
     verified = data.get("verified_paragraph", "")
-    return str(verified).strip() if verified else ""
+    confidence = data.get("confidence", "medium")
+    return (str(verified).strip() if verified else "", str(confidence).lower())
 
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
 def generate_producer_profile(producer_name: str) -> dict:
     """
-    Return a producer profile dict: {"paragraph": "..."}.
+    Return a producer profile dict: {"paragraph": "...", "status": "verified"|"unverified"}.
 
-    Checks local cache first. On miss, runs two-stage LLM generation + verification
-    and caches the result for future reuse.
+    Checks local cache first (respects TTL for unverified entries). On miss, runs
+    two-stage LLM generation + verification and caches the result.
 
-    Returns {"paragraph": ""} on any failure (never raises).
+    Returns {"paragraph": "", "status": "unverified"} when no reliable info exists.
+    Never raises.
     """
-    empty = {"paragraph": ""}
+    empty = {"paragraph": "", "status": "unverified"}
 
     if not producer_name or not producer_name.strip():
         return empty
@@ -138,34 +162,81 @@ def generate_producer_profile(producer_name: str) -> dict:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 cached = json.load(f)
+
             # Migrate old bullet format → paragraph
             if "bullets" in cached and "paragraph" not in cached:
-                cached = {"paragraph": " ".join(cached["bullets"])}
+                cached = {"paragraph": " ".join(cached["bullets"]), "status": "verified"}
                 with open(path, "w", encoding="utf-8") as f:
                     json.dump(cached, f, indent=2)
                 logger.info("Migrated cached profile for '%s' from bullets to paragraph", producer_name)
-            logger.info("Using cached producer profile for '%s'", producer_name)
-            return cached
+
+            # Ensure status field exists (backcompat for old cache entries)
+            if "status" not in cached:
+                cached["status"] = "verified" if cached.get("paragraph") else "unverified"
+
+            # Check TTL for unverified entries — re-check after UNVERIFIED_TTL_DAYS
+            if cached.get("status") == "unverified" and cached.get("cached_at"):
+                cached_at = datetime.fromisoformat(cached["cached_at"])
+                if datetime.now() - cached_at > timedelta(days=UNVERIFIED_TTL_DAYS):
+                    logger.info("Unverified cache expired for '%s', re-generating", producer_name)
+                else:
+                    logger.info("Using cached unverified profile for '%s' (TTL not expired)", producer_name)
+                    return cached
+            elif cached.get("status") == "verified":
+                logger.info("Using cached verified profile for '%s'", producer_name)
+                return cached
+            elif cached.get("status") == "unverified":
+                # No cached_at field — old unverified entry, re-generate
+                logger.info("Unverified cache missing timestamp for '%s', re-generating", producer_name)
+            else:
+                logger.info("Using cached producer profile for '%s'", producer_name)
+                return cached
         except Exception as exc:
             logger.warning("Failed to read cached profile for '%s': %s", producer_name, exc)
 
     # ── Cache miss: generate + verify ──
     try:
         logger.info("Generating producer profile for '%s'", producer_name)
-        raw_paragraph = _generate_profile(producer_name)
+        raw_paragraph, gen_confidence = _generate_profile(producer_name)
 
-        if not raw_paragraph:
-            logger.warning("Stage 1 returned no content for '%s'", producer_name)
-            return empty
+        # Confidence gate: if the LLM has no knowledge, stop immediately
+        if gen_confidence == "none" or not raw_paragraph:
+            logger.info("Stage 1 returned confidence='%s' for '%s' — marking unverified",
+                        gen_confidence, producer_name)
+            result = {
+                "paragraph": "",
+                "status": "unverified",
+                "cached_at": datetime.now().isoformat(),
+            }
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(result, f, indent=2)
+            return result
 
-        verified_paragraph = _verify_profile(producer_name, raw_paragraph)
-        result = {"paragraph": verified_paragraph}
+        verified_paragraph, verify_confidence = _verify_profile(producer_name, raw_paragraph)
+
+        # If verification strips everything or returns no confidence, mark unverified
+        if not verified_paragraph or verify_confidence == "none":
+            logger.info("Stage 2 returned confidence='%s' for '%s' — marking unverified",
+                        verify_confidence, producer_name)
+            result = {
+                "paragraph": "",
+                "status": "unverified",
+                "cached_at": datetime.now().isoformat(),
+            }
+        else:
+            result = {
+                "paragraph": verified_paragraph,
+                "status": "verified",
+                "cached_at": datetime.now().isoformat(),
+            }
 
         # Persist to cache
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
             json.dump(result, f, indent=2)
-        logger.info("Cached producer profile for '%s' (%d chars)", producer_name, len(verified_paragraph))
+        logger.info("Cached producer profile for '%s' (status=%s, %d chars)",
+                     producer_name, result["status"], len(result.get("paragraph", "")))
 
         return result
 

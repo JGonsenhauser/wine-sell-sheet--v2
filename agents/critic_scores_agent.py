@@ -30,6 +30,9 @@ Provide known critic scores for the wine described.
 Return ONLY valid JSON. If you are not highly confident a score exists and is accurate, omit it entirely.
 Do NOT fabricate or estimate scores. Only include scores you have strong knowledge of.
 
+CRITICAL: If you are not certain this producer and wine actually exist, return {"scores": []}.
+Do NOT invent scores for wines you don't recognize.
+
 Return this exact structure:
 {
   "scores": [

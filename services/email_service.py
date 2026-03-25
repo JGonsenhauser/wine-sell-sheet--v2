@@ -64,6 +64,7 @@ def send_sell_sheet(
     docx_buffer: BytesIO,
     filename: str,
     not_found_wines: list[dict] = None,
+    data_notes: list[str] = None,
 ) -> None:
     """
     Send an email with the .docx sell sheet attached via Gmail SMTP.
@@ -74,6 +75,8 @@ def send_sell_sheet(
         docx_buffer:     BytesIO containing the .docx file
         filename:        attachment filename (e.g. "sell_sheet_caymus_20240101.docx")
         not_found_wines: list of wine request dicts that had no match in the sheet
+        data_notes:      list of human-readable notes about data gaps (missing logo,
+                         unverified profile, fallback tasting notes, etc.)
     """
     _check_config()
 
@@ -100,6 +103,12 @@ def send_sell_sheet(
             "\nPlease double-check the spelling or confirm these wines are in your "
             "Google Sheet, then resend your request.\n\n"
         )
+
+    if data_notes:
+        body_text += "ℹ️ Data Notes:\n"
+        for note in data_notes:
+            body_text += f"  • {note}\n"
+        body_text += "\n"
 
     body_text += "Reply to this email if you need any changes."
     msg.attach(MIMEText(body_text, "plain"))

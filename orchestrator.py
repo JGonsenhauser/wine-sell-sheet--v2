@@ -40,12 +40,19 @@ from agents.quality_evaluator import (
     evaluate_critic_scores,
     filter_verified_scores,
 )
-from agents.tasting_notes_agent import generate_tasting_note
+from agents.tasting_notes_agent import generate_tasting_note, FALLBACK_NOTE
 from services.db_service import log_request
 from services.docx_service import build_sell_sheet
 from services.email_service import send_ack_reply, send_error_reply, send_sell_sheet
+from services.logo_service import get_or_fetch_producer_logo
 from services.portfolio_ingestion_service import is_portfolio_update, extract_tenant_id
-from services.sheets_service import lookup_wines
+from services.sheets_service import (
+    lookup_wines,
+    get_cached_producer,
+    save_producer,
+    get_cached_tasting_note,
+    save_tasting_note,
+)
 from services.tenant_service import UnregisteredSenderError, resolve_tenant
 
 logger = logging.getLogger(__name__)
@@ -258,26 +265,53 @@ def _run_pipeline(sender_email: str, subject: str, email_body: str) -> None:
     else:
         logger.info("Step 4: skipping fit analysis (no outlet context)")
 
-    # ── Step 5: Enrich with tasting notes + critic scores (parallel) ──────────
+    # ── Step 5: Check sheet cache for producer info ─────────────────────────
     producer_profile = None
+    profile_producer = None
+    if sheet_type == "single_producer" and found:
+        profile_producer = found[0].get("producer_name", "")
+        # Check Google Sheet for cached producer info
+        cached_prod = get_cached_producer(profile_producer, sheets_id)
+        if cached_prod and cached_prod.get("status") == "verified" and cached_prod.get("summary"):
+            logger.info("Using sheet-cached producer profile for '%s'", profile_producer)
+            producer_profile = {
+                "paragraph": cached_prod["summary"],
+                "status": "verified",
+            }
+
+    # ── Step 5b: Check sheet cache for tasting notes ──────────────────────────
+    if sheet_type != "wine_event":
+        for wine in found:
+            cached_note, cached_source = get_cached_tasting_note(
+                wine.get("producer_name", ""),
+                wine.get("wine_name", ""),
+                str(wine.get("vintage", "")),
+                sheets_id,
+            )
+            if cached_note and not outlet_type:
+                # Only use cached notes when no outlet context (outlet-specific notes vary)
+                wine["_cached_tasting_note"] = cached_note
+                wine["_cached_note_source"] = cached_source
+                logger.info("Using sheet-cached tasting note for %s", wine.get("wine_name", "?"))
+
+    # ── Step 6: Enrich with tasting notes + critic scores (parallel) ──────────
     if sheet_type == "wine_event":
-        logger.info("Step 5: skipping enrichment for wine_event sheet")
+        logger.info("Step 6: skipping enrichment for wine_event sheet")
         enriched = found
     else:
-        logger.info("Step 5: enriching %d wines with LLM tasting notes and critic scores", len(found))
-        profile_producer = None
-        if sheet_type == "single_producer" and found:
-            profile_producer = found[0].get("producer_name", "")
-        enriched, producer_profile = _enrich_wines_parallel(
+        logger.info("Step 6: enriching %d wines with LLM tasting notes and critic scores", len(found))
+        enriched, enriched_profile = _enrich_wines_parallel(
             found,
-            profile_producer=profile_producer,
+            profile_producer=profile_producer if not producer_profile else None,
             outlet_context=outlet_context,
             outlet_type=outlet_type,
         )
+        if enriched_profile and not producer_profile:
+            producer_profile = enriched_profile
 
-    # ── Step 6: Quality evaluation — verify critic scores ─────────────────────
+    # ── Step 7: Quality evaluation — verify critic scores ─────────────────────
     if sheet_type != "wine_event":
-        logger.info("Step 6: verifying critic scores")
+        logger.info("Step 7: verifying critic scores")
         for wine in enriched:
             scores = wine.get("critic_scores", [])
             if scores:
@@ -292,15 +326,22 @@ def _run_pipeline(sender_email: str, subject: str, email_body: str) -> None:
                         )
                     wine["critic_scores"] = verified
 
-    # ── Step 7: Build .docx with tenant branding ──────────────────────────────
-    logger.info("Step 7: building %s sell sheet for tenant '%s'", sheet_type, tenant["id"])
+    # ── Step 7b: Write back to Google Sheet ───────────────────────────────────
+    if sheet_type != "wine_event":
+        _write_back_to_sheet(enriched, producer_profile, profile_producer, sheets_id)
+
+    # ── Step 8: Build data-notes for email ────────────────────────────────────
+    data_notes = _build_data_notes(enriched, producer_profile, profile_producer)
+
+    # ── Step 9: Build .docx with tenant branding ──────────────────────────────
+    logger.info("Step 9: building %s sell sheet for tenant '%s'", sheet_type, tenant["id"])
     docx_buffer = build_sell_sheet(
         enriched, sheet_type, tenant=tenant, rep=rep,
         producer_profile=producer_profile,
         outlet_profile=outlet_profile,
     )
 
-    # ── Step 8: Send email ────────────────────────────────────────────────────
+    # ── Step 10: Send email ───────────────────────────────────────────────────
     filename = _make_filename(enriched, sheet_type, outlet_name)
     if sheet_type == "wine_event":
         reply_subject = f"Re: {subject} — Your Event Order Sheet" if subject else "Your Event Order Sheet is Ready"
@@ -309,8 +350,11 @@ def _run_pipeline(sender_email: str, subject: str, email_body: str) -> None:
     else:
         reply_subject = f"Re: {subject} — Your Sell Sheet" if subject else "Your Sell Sheet is Ready"
 
-    logger.info("Step 8: sending sell sheet to %s (%s)", sender_email, filename)
-    send_sell_sheet(sender_email, reply_subject, docx_buffer, filename, not_found_wines=not_found)
+    logger.info("Step 10: sending sell sheet to %s (%s)", sender_email, filename)
+    send_sell_sheet(
+        sender_email, reply_subject, docx_buffer, filename,
+        not_found_wines=not_found, data_notes=data_notes or None,
+    )
 
     processing_ms = int(time.time() * 1000) - pipeline_start
     logger.info("Pipeline complete for %s (%dms)", sender_email, processing_ms)
@@ -340,6 +384,7 @@ def _enrich_wines_parallel(
     """
     Add 'tasting_note' and 'critic_scores' to each wine dict.
     Tasting notes are now context-aware (adapted to outlet).
+    Uses cached tasting notes from the sheet when available (no outlet context).
     """
     enriched = [dict(w) for w in wines]
     producer_profile = None
@@ -347,17 +392,23 @@ def _enrich_wines_parallel(
     tasks = {}
     with ThreadPoolExecutor(max_workers=MAX_LLM_WORKERS) as executor:
         for i, wine in enumerate(enriched):
-            tasks[executor.submit(
-                generate_tasting_note, wine,
-                outlet_context=outlet_context,
-                outlet_type=outlet_type,
-            )] = ("note", i)
+            # Use cached tasting note if available (set by orchestrator from sheet cache)
+            cached_note = wine.pop("_cached_tasting_note", None)
+            cached_source = wine.pop("_cached_note_source", None)
+            if cached_note:
+                enriched[i]["tasting_note"] = cached_note
+                enriched[i]["_note_source"] = cached_source or "sheet_cache"
+            else:
+                tasks[executor.submit(
+                    generate_tasting_note, wine,
+                    outlet_context=outlet_context,
+                    outlet_type=outlet_type,
+                )] = ("note", i)
+
             tasks[executor.submit(get_critic_scores, wine)] = ("scores", i)
 
-        profile_future = None
         if profile_producer:
-            profile_future = executor.submit(generate_producer_profile, profile_producer)
-            tasks[profile_future] = ("profile", -1)
+            tasks[executor.submit(generate_producer_profile, profile_producer)] = ("profile", -1)
 
         for future in as_completed(tasks):
             task_type, idx = tasks[future]
@@ -377,6 +428,84 @@ def _enrich_wines_parallel(
                     enriched[idx]["critic_scores"] = []
 
     return enriched, producer_profile
+
+
+def _write_back_to_sheet(
+    wines: list[dict],
+    producer_profile: dict | None,
+    profile_producer: str | None,
+    sheets_id: str,
+) -> None:
+    """Write verified producer info and tasting notes back to Google Sheet for caching."""
+    try:
+        # Write producer info
+        if profile_producer and producer_profile:
+            logo_path = get_or_fetch_producer_logo(profile_producer)
+            save_producer(
+                producer_name=profile_producer,
+                summary=producer_profile.get("paragraph", ""),
+                country="",  # extracted from profile if available
+                region="",
+                logo_cached=logo_path is not None,
+                status=producer_profile.get("status", "unverified"),
+                sheets_id=sheets_id,
+            )
+
+        # Write tasting notes (only non-fallback, non-outlet-specific notes)
+        for wine in wines:
+            note = wine.get("tasting_note", "")
+            source = wine.get("_note_source", "")
+            if note and note != FALLBACK_NOTE and source in ("web_critic", "llm_verified"):
+                save_tasting_note(
+                    producer_name=wine.get("producer_name", ""),
+                    wine_name=wine.get("wine_name", ""),
+                    vintage=str(wine.get("vintage", "")),
+                    note=note,
+                    source=source,
+                    sheets_id=sheets_id,
+                )
+    except Exception as exc:
+        logger.warning("Failed to write back to sheet: %s", exc)
+
+
+def _build_data_notes(
+    wines: list[dict],
+    producer_profile: dict | None,
+    profile_producer: str | None,
+) -> list[str]:
+    """Build a list of human-readable data-gap notes for the email body."""
+    notes = []
+
+    # Check producer profile status
+    if producer_profile and producer_profile.get("status") == "unverified":
+        notes.append("No confirmed producer information was available"
+                     + (f" for {profile_producer}." if profile_producer else "."))
+
+    # Check for missing logo (single producer sheets)
+    if profile_producer:
+        logo_path = get_or_fetch_producer_logo(profile_producer)
+        if not logo_path:
+            notes.append(
+                f"No logo image could be found for {profile_producer} — "
+                "the producer name has been typed on the sell sheet instead."
+            )
+
+    # Check for fallback tasting notes
+    fallback_wines = [
+        w.get("wine_name", "Unknown")
+        for w in wines
+        if w.get("tasting_note") == FALLBACK_NOTE
+    ]
+    if fallback_wines:
+        if len(fallback_wines) <= 3:
+            wine_list = ", ".join(fallback_wines)
+            notes.append(f"No verified tasting notes were available for: {wine_list}.")
+        else:
+            notes.append(
+                f"No verified tasting notes were available for {len(fallback_wines)} wines on this sheet."
+            )
+
+    return notes
 
 
 def _handle_portfolio_update(

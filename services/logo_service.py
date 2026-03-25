@@ -52,7 +52,10 @@ def _guess_domains_via_llm(producer_name: str) -> list[str]:
                         "return up to 3 most likely official website domains, ordered "
                         "from most to least likely (e.g. 'caymusvineyards.com'). "
                         "Return ONLY valid JSON: {\"domains\": [\"domain1.com\", \"domain2.com\"]} "
-                        "If you are not confident about any, return {\"domains\": []}."
+                        "CRITICAL: If you are not confident this producer has an official "
+                        "website, return {\"domains\": []}. Do NOT guess generic or "
+                        "unrelated domains. Only return domains you are highly confident "
+                        "belong to this specific wine producer."
                     ),
                 },
                 {"role": "user", "content": producer_name},

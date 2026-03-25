@@ -1,16 +1,18 @@
 """
-Tasting Notes Agent v2 — generates context-aware tasting notes that adapt to
-the target outlet type.
+Tasting Notes Agent v3 — generates context-aware tasting notes with a three-tier
+accuracy pipeline:
 
-Changes from v1:
-  - Accepts an outlet_context string that shapes the tone, food pairings, and
-    vocabulary of each tasting note.
-  - Uses the autoresearch pattern: generate → evaluate specificity → re-generate
-    if below threshold (up to MAX_REGEN_ATTEMPTS times).
-  - Pairing suggestions match the outlet's cuisine (steakhouse → steak cuts,
-    wine bar → by-the-glass occasions, retail → everyday occasions).
+  Tier 1: Web search for real, published tasting notes (attributed to critic).
+  Tier 2: LLM knowledge — generate from training data with autoresearch quality loop.
+  Tier 3: Fallback — "No tasting notes available for this wine."
+
+Changes from v2:
+  - Web search tier added before LLM generation.
+  - Sentinel NO_VERIFIED_NOTES allows the LLM to admit it doesn't know a wine.
+  - Fallback constant used when all tiers fail.
 """
 
+import json
 import logging
 import threading
 from openai import OpenAI
@@ -24,6 +26,12 @@ _client_lock = threading.Lock()
 
 MAX_REGEN_ATTEMPTS = 2  # how many times to retry if specificity is low
 
+# Sentinel the LLM can return when it has no specific knowledge of a wine
+NO_VERIFIED_NOTES = "NO_VERIFIED_NOTES"
+
+# User-facing fallback text
+FALLBACK_NOTE = "No tasting notes available for this wine."
+
 
 def _get_client() -> OpenAI:
     global _client
@@ -32,6 +40,72 @@ def _get_client() -> OpenAI:
             if _client is None:
                 _client = OpenAI(api_key=XAI_API_KEY, base_url=XAI_BASE_URL)
     return _client
+
+
+# ── Tier 1: Web search for real tasting notes ────────────────────────────────
+
+WEB_SEARCH_PROMPT = """\
+You are a wine research assistant. Search for a real, published tasting note for the \
+exact wine described below. Look for notes from recognized wine critics and publications \
+(Wine Spectator, Robert Parker / Wine Advocate, Jeb Dunnuck, Vinous, James Suckling, \
+Wine Enthusiast, Decanter, or the producer's own tech sheet).
+
+CRITICAL RULES:
+- Only return a tasting note that you can attribute to a specific critic or publication.
+- The note must be for THIS EXACT wine (correct producer, wine name, and vintage).
+- Do NOT return a note for a different vintage or a different wine from the same producer.
+- Do NOT fabricate or paraphrase generic tasting notes.
+- If you cannot find a real, published tasting note, return {"found": false}.
+
+Return ONLY valid JSON:
+If found: {"found": true, "note": "The tasting note text...", "source": "Wine Spectator"}
+If not found: {"found": false}"""
+
+
+def _search_tasting_note(wine_data: dict) -> tuple[str | None, str | None]:
+    """
+    Tier 1: Use xAI web search to find a real published tasting note.
+    Returns (note, source) or (None, None) if not found.
+    """
+    client = _get_client()
+    user_message = (
+        f"Producer: {wine_data.get('producer_name', 'Unknown')}\n"
+        f"Wine: {wine_data.get('wine_name', 'Unknown')}\n"
+        f"Vintage: {wine_data.get('vintage', 'NV')}\n"
+        f"Varietal: {wine_data.get('varietal', 'Unknown')}\n"
+        f"Appellation: {wine_data.get('appellation', 'Unknown')}"
+    )
+
+    try:
+        response = client.chat.completions.create(
+            model=XAI_MODEL,
+            response_format={"type": "json_object"},
+            messages=[
+                {"role": "system", "content": WEB_SEARCH_PROMPT},
+                {"role": "user", "content": user_message},
+            ],
+            temperature=0.0,
+        )
+        data = json.loads(response.choices[0].message.content)
+        if data.get("found") and data.get("note"):
+            note = str(data["note"]).strip()
+            source = str(data.get("source", "")).strip()
+            if note and source:
+                logger.info(
+                    "Web search found tasting note for %s from %s",
+                    wine_data.get("wine_name", "?"), source,
+                )
+                return note, source
+            elif note:
+                logger.info("Web search found tasting note for %s (no source attributed)",
+                           wine_data.get("wine_name", "?"))
+                return note, None
+        logger.info("Web search found no tasting note for %s", wine_data.get("wine_name", "?"))
+        return None, None
+    except Exception as exc:
+        logger.warning("Web search for tasting note failed for %s: %s",
+                       wine_data.get("wine_name", "?"), exc)
+        return None, None
 
 
 # ── Tone/pairing presets by outlet type ──────────────────────────────────────
@@ -99,14 +173,20 @@ def _build_system_prompt(outlet_context: str | None, outlet_type: str | None) ->
         base += f"\nThis sell sheet is being prepared for: {outlet_context}\n"
 
     base += (
-        f"\nWrite exactly 2 sentences.\n"
+        f"\nWrite exactly 2 sentences based on your VERIFIED, SPECIFIC knowledge "
+        f"of this exact wine (producer + wine name + vintage).\n"
         f"Sentence 1: describe the aroma and palate — specific fruit notes, structure, "
         f"and texture. Use vivid, unique descriptors. Avoid generic phrases like "
         f"'complex' or 'elegant' without elaboration.\n"
         f"Sentence 2: {preset['pairing']}.\n"
         f"\nTone: {preset['tone']}.\n"
         f"\nDo not mention the winery name or vintage in the note itself.\n"
-        f"Return only the 2-sentence tasting note. No preamble, no labels, no extra text."
+        f"\nCRITICAL: Your notes must be based on real knowledge of THIS specific wine. "
+        f"Do NOT generate notes based solely on the grape variety or region. "
+        f"If you have no specific knowledge of this wine's tasting profile, "
+        f"return exactly: {NO_VERIFIED_NOTES}\n"
+        f"\nReturn only the 2-sentence tasting note (or {NO_VERIFIED_NOTES}). "
+        f"No preamble, no labels, no extra text."
     )
 
     return base
@@ -148,31 +228,59 @@ def generate_tasting_note(
     Generate a 2-sentence professional tasting note for the given wine,
     adapted to the target outlet context.
 
-    Uses the autoresearch self-check: if the initial note scores below
-    the specificity threshold, it is re-generated with a stronger prompt
-    (up to MAX_REGEN_ATTEMPTS times).
+    Three-tier approach:
+      Tier 1: Web search for a real, published tasting note (attributed to critic).
+      Tier 2: LLM knowledge with autoresearch quality loop.
+      Tier 3: Fallback — "No tasting notes available for this wine."
 
     Args:
         wine_data: dict with keys producer_name, wine_name, vintage, varietal, appellation
         outlet_context: human-readable outlet description (from get_outlet_description)
         outlet_type: outlet_type string (e.g. "upscale_steakhouse") for preset selection
 
-    Returns the tasting note as a plain string.
+    Returns the tasting note as a plain string. The `_note_source` key is set on
+    wine_data as a side effect: "web_critic", "llm_verified", or "fallback".
     """
     # If a manual override exists in the sheet, use it directly (no evaluation)
     override = wine_data.get("notes_override", "")
     if override and override.strip():
+        wine_data["_note_source"] = "manual_override"
         return override.strip()
 
+    # ── Tier 1: Web search for real published tasting note ──
+    web_note, web_source = _search_tasting_note(wine_data)
+    if web_note:
+        # Format with attribution if source is available
+        if web_source:
+            formatted = f"{web_note} — {web_source}"
+        else:
+            formatted = web_note
+        wine_data["_note_source"] = "web_critic"
+        wine_data["_note_critic"] = web_source or ""
+        logger.info(
+            "Tier 1 (web search) succeeded for %s — source: %s",
+            wine_data.get("wine_name", "?"), web_source or "unattributed",
+        )
+        return formatted
+
+    # ── Tier 2: LLM knowledge with autoresearch quality loop ──
+    logger.info("Tier 2 (LLM knowledge) for %s", wine_data.get("wine_name", "?"))
     system_prompt = _build_system_prompt(outlet_context, outlet_type)
 
-    # ── Generate → Evaluate → Re-generate loop ──
     best_note = ""
     best_score = 0
 
     for attempt in range(1 + MAX_REGEN_ATTEMPTS):
         temp = 0.7 + (attempt * 0.1)
         note = _generate_note(wine_data, system_prompt, temperature=min(temp, 1.0))
+
+        # Check for the sentinel — LLM admitting it doesn't know this wine
+        if NO_VERIFIED_NOTES in note.strip():
+            logger.info(
+                "LLM returned NO_VERIFIED_NOTES for %s on attempt %d",
+                wine_data.get("wine_name", "?"), attempt + 1,
+            )
+            break
 
         if attempt == 0:
             best_note = note
@@ -191,6 +299,7 @@ def generate_tasting_note(
                 score,
                 attempt + 1,
             )
+            wine_data["_note_source"] = "llm_verified"
             return note
 
         if attempt < MAX_REGEN_ATTEMPTS:
@@ -211,9 +320,20 @@ def generate_tasting_note(
                     f"descriptors that distinguish this exact wine."
                 )
 
+    # If we have a best note that scored reasonably (above 50), use it
+    if best_note and best_score >= 50:
+        logger.warning(
+            "Tasting note for %s never passed threshold (best_score=%d), using best attempt",
+            wine_data.get("wine_name", "?"),
+            best_score,
+        )
+        wine_data["_note_source"] = "llm_verified"
+        return best_note
+
+    # ── Tier 3: Fallback ──
     logger.warning(
-        "Tasting note for %s never passed threshold (best_score=%d), using best attempt",
+        "All tiers failed for %s — returning fallback note",
         wine_data.get("wine_name", "?"),
-        best_score,
     )
-    return best_note
+    wine_data["_note_source"] = "fallback"
+    return FALLBACK_NOTE

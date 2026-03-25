@@ -1,6 +1,9 @@
 """
 Google Sheets service — authenticates via service account and fuzzy-matches
 wines from the user's master wine list.
+
+Also manages the 'producers' tab for caching verified producer info, and
+tasting note caching on the wine_list tab.
 """
 
 import base64
@@ -8,6 +11,7 @@ import json
 import logging
 import os
 import tempfile
+from datetime import date
 
 import gspread
 from google.oauth2.service_account import Credentials
@@ -24,6 +28,8 @@ SCOPES = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/a
 # Fuzzy match threshold (0-100). Lower = more permissive.
 PRODUCER_MATCH_THRESHOLD = 75
 WINE_MATCH_THRESHOLD = 65
+
+PRODUCERS_TAB = "producers"
 
 
 def _get_client() -> gspread.Client:
@@ -184,3 +190,172 @@ def _placeholder(req: dict) -> dict:
         "notes_override": "",
         "_not_found": True,
     }
+
+
+# ── Producers tab: cache verified producer info ─────────────────────────────
+
+_PRODUCER_HEADERS = [
+    "producer_name", "summary", "country", "region",
+    "logo_cached", "verified_date", "status",
+]
+
+
+def _get_or_create_producers_tab(sheets_id: str) -> gspread.Worksheet:
+    """Get the producers tab, creating it with headers if it doesn't exist."""
+    client = _get_client()
+    spreadsheet = client.open_by_key(sheets_id)
+    try:
+        ws = spreadsheet.worksheet(PRODUCERS_TAB)
+    except gspread.WorksheetNotFound:
+        ws = spreadsheet.add_worksheet(title=PRODUCERS_TAB, rows=100, cols=len(_PRODUCER_HEADERS))
+        ws.update("A1", [_PRODUCER_HEADERS])
+        logger.info("Created '%s' tab in sheet %s", PRODUCERS_TAB, sheets_id)
+    return ws
+
+
+def get_cached_producer(producer_name: str, sheets_id: str) -> dict | None:
+    """
+    Look up a producer in the producers tab.
+    Returns the row as a dict, or None if not found.
+    """
+    try:
+        ws = _get_or_create_producers_tab(sheets_id)
+        records = ws.get_all_records()
+        name_lower = producer_name.strip().lower()
+        for row in records:
+            if str(row.get("producer_name", "")).strip().lower() == name_lower:
+                return row
+        return None
+    except Exception as exc:
+        logger.warning("Failed to read cached producer '%s': %s", producer_name, exc)
+        return None
+
+
+def save_producer(
+    producer_name: str,
+    summary: str,
+    country: str,
+    region: str,
+    logo_cached: bool,
+    status: str,
+    sheets_id: str,
+) -> None:
+    """
+    Upsert a producer row in the producers tab.
+    If the producer already exists, update the row. Otherwise, append a new row.
+    """
+    try:
+        ws = _get_or_create_producers_tab(sheets_id)
+        records = ws.get_all_records()
+        name_lower = producer_name.strip().lower()
+        today = date.today().isoformat()
+
+        new_row = [
+            producer_name.strip(),
+            summary,
+            country,
+            region,
+            "yes" if logo_cached else "no",
+            today,
+            status,
+        ]
+
+        # Check if producer already exists
+        for i, row in enumerate(records):
+            if str(row.get("producer_name", "")).strip().lower() == name_lower:
+                # Update existing row (row index i+2: +1 for header, +1 for 1-based)
+                row_num = i + 2
+                ws.update(f"A{row_num}", [new_row])
+                logger.info("Updated producer '%s' in sheet (row %d)", producer_name, row_num)
+                return
+
+        # Append new row
+        ws.append_row(new_row, value_input_option="RAW")
+        logger.info("Saved new producer '%s' to sheet", producer_name)
+    except Exception as exc:
+        logger.warning("Failed to save producer '%s' to sheet: %s", producer_name, exc)
+
+
+# ── Tasting note cache on wine_list tab ─────────────────────────────────────
+
+def get_cached_tasting_note(
+    producer_name: str, wine_name: str, vintage: str, sheets_id: str,
+) -> tuple[str | None, str | None]:
+    """
+    Look up a cached tasting note for a specific wine.
+    Returns (note, source) or (None, None) if not cached.
+    """
+    try:
+        all_wines = _fetch_all_wines(sheets_id)
+        p_lower = producer_name.strip().lower()
+        w_lower = wine_name.strip().lower()
+        v_str = str(vintage).strip()
+
+        for row in all_wines:
+            if (str(row.get("producer_name", "")).strip().lower() == p_lower
+                    and str(row.get("wine_name", "")).strip().lower() == w_lower
+                    and str(row.get("vintage", "")).strip() == v_str):
+                note = str(row.get("cached_tasting_note", "")).strip()
+                source = str(row.get("tasting_note_source", "")).strip()
+                if note:
+                    return note, source or None
+                return None, None
+        return None, None
+    except Exception as exc:
+        logger.warning("Failed to read cached tasting note: %s", exc)
+        return None, None
+
+
+def save_tasting_note(
+    producer_name: str, wine_name: str, vintage: str,
+    note: str, source: str, sheets_id: str,
+) -> None:
+    """
+    Write a tasting note to the cached_tasting_note column on the wine_list tab.
+    Creates the columns if they don't exist.
+    """
+    try:
+        client = _get_client()
+        spreadsheet = client.open_by_key(sheets_id)
+        ws = spreadsheet.worksheet(WINE_LIST_TAB)
+        headers = ws.row_values(1)
+
+        # Ensure cached_tasting_note and tasting_note_source columns exist
+        note_col = None
+        source_col = None
+
+        if "cached_tasting_note" in headers:
+            note_col = headers.index("cached_tasting_note") + 1
+        else:
+            note_col = len(headers) + 1
+            ws.update_cell(1, note_col, "cached_tasting_note")
+            headers.append("cached_tasting_note")
+
+        if "tasting_note_source" in headers:
+            source_col = headers.index("tasting_note_source") + 1
+        else:
+            source_col = len(headers) + 1
+            ws.update_cell(1, source_col, "tasting_note_source")
+            headers.append("tasting_note_source")
+
+        # Find the matching row
+        all_data = ws.get_all_records()
+        p_lower = producer_name.strip().lower()
+        w_lower = wine_name.strip().lower()
+        v_str = str(vintage).strip()
+
+        for i, row in enumerate(all_data):
+            if (str(row.get("producer_name", "")).strip().lower() == p_lower
+                    and str(row.get("wine_name", "")).strip().lower() == w_lower
+                    and str(row.get("vintage", "")).strip() == v_str):
+                row_num = i + 2  # +1 header, +1 for 1-based
+                ws.update_cell(row_num, note_col, note)
+                ws.update_cell(row_num, source_col, source)
+                logger.info("Cached tasting note for %s %s %s (source=%s)",
+                           producer_name, wine_name, vintage, source)
+                return
+
+        logger.warning("Could not find wine row to cache tasting note: %s %s %s",
+                      producer_name, wine_name, vintage)
+    except Exception as exc:
+        logger.warning("Failed to save tasting note to sheet: %s", exc)

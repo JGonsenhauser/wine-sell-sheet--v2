@@ -31,6 +31,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
 
+from agents.tasting_notes_agent import FALLBACK_NOTE
 from services.logo_service import get_distributor_logo_path, get_or_fetch_producer_logo
 
 logger = logging.getLogger(__name__)
@@ -219,12 +220,18 @@ def _build_single_producer(
         p_outlet = doc.add_paragraph(f"Curated for {outlet_name}", style="ProducerProfile")
         p_outlet.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
-    # Producer profile — fact-checked paragraph
+    # Producer profile — fact-checked paragraph or unverified fallback
     has_profile = producer_profile and (
         producer_profile.get("paragraph") or producer_profile.get("bullets")
     )
     if has_profile:
         _add_producer_profile(doc, producer_profile)
+    elif producer_profile and producer_profile.get("status") == "unverified":
+        p_unverified = doc.add_paragraph(
+            "No confirmed producer information available.",
+            style="ProducerProfile",
+        )
+        p_unverified.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
     _add_rule(doc)
 
@@ -400,9 +407,12 @@ def _add_wine_block(doc: Document, wine: dict, include_producer: bool = False, s
     if spacing:
         p_line.paragraph_format.space_before = spacing
 
-    # Tasting note — 11pt, no italics
+    # Tasting note — 11pt, no italics (fallback notes rendered in ProducerProfile style)
     if tasting_note:
-        p_note = doc.add_paragraph(tasting_note, style="TastingNote")
+        if tasting_note == FALLBACK_NOTE:
+            p_note = doc.add_paragraph(tasting_note, style="ProducerProfile")
+        else:
+            p_note = doc.add_paragraph(tasting_note, style="TastingNote")
         p_note.alignment = WD_ALIGN_PARAGRAPH.LEFT
 
     # Critic scores
