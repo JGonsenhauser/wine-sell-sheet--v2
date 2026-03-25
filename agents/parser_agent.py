@@ -56,6 +56,12 @@ For each wine mentioned, extract:
 - vintage: the year if mentioned (null if not specified)
 - varietal: the grape variety if mentioned (null if not specified)
 
+AMBIGUOUS INPUT: If the input could be EITHER a wine name or a producer name
+(e.g. "sassoalloro", "J&T rose"), set BOTH producer AND wine_name to the same
+value. This allows the matching system to search both columns. Examples:
+  "sassoalloro" → {"producer": "sassoalloro", "wine_name": "sassoalloro"}
+  "J&T rose" → {"producer": "J&T rose", "wine_name": "J&T rose"}
+
 Also extract:
 - outlet_name: if the rep mentions a specific restaurant, bar, hotel, or retail
   account (e.g. "for The Capital Grille", "for Carbone", "for Total Wine"),

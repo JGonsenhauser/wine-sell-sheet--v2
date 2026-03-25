@@ -18,7 +18,7 @@ def normalize(text: str) -> str:
 # Common words to strip when matching producer names
 _NOISE_WORDS = {
     "winery", "vineyards", "vineyard", "estates", "estate",
-    "cellars", "cellar", "wines", "wine", "the", "and", "&",
+    "cellars", "cellar", "wines", "wine", "the", "and",
     "domaine", "chateau", "château", "bodega", "bodegas",
 }
 

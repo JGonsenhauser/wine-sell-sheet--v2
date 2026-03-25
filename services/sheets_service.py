@@ -75,6 +75,9 @@ def lookup_wines(parsed_wines: list[dict], sheets_id: str) -> list[dict]:
 
     for req in parsed_wines:
         matches = _find_matches(req, all_wines)
+        if not matches:
+            # Fallback: producer match failed — search by wine name across all rows
+            matches = _fallback_wine_name_search(req, all_wines)
         if matches:
             for match in matches:
                 key = (
@@ -172,6 +175,81 @@ def _find_matches(req: dict, all_wines: list[dict]) -> list[dict]:
         ) >= PRODUCER_MATCH_THRESHOLD
     ]
     return producer_matches
+
+
+def _fallback_wine_name_search(req: dict, all_wines: list[dict]) -> list[dict]:
+    """
+    Fallback search when producer matching fails. Searches the request terms
+    against both wine_name and producer_name columns across all rows.
+
+    This handles cases where:
+      - The user typed a wine name as the producer (e.g. "sassoalloro")
+      - The user typed a partial or ambiguous name (e.g. "J&T rose")
+
+    Uses a composite score that rewards matches using MORE of the search terms
+    (token_sort_ratio penalizes length mismatches unlike token_set_ratio).
+    """
+    # Build search string — deduplicate if producer == wine_name (ambiguous input)
+    producer_raw = req.get("producer", "").strip()
+    wine_raw = req.get("wine_name", "").strip()
+
+    if producer_raw.lower() == wine_raw.lower():
+        search_terms = producer_raw
+    else:
+        search_terms = " ".join(filter(None, [producer_raw, wine_raw])).strip()
+
+    if not search_terms:
+        return []
+
+    search_normalized = normalize(search_terms)
+    vintage_req = str(req.get("vintage") or "").strip()
+
+    logger.info("Fallback search: '%s' (normalized: '%s')", search_terms, search_normalized)
+
+    scored = []
+    for row in all_wines:
+        row_wine = normalize(str(row.get("wine_name", "")))
+        row_producer = normalize(str(row.get("producer_name", "")))
+        row_combined = f"{row_producer} {row_wine}"
+
+        # token_sort_ratio penalizes length differences (prefers closer-length matches)
+        wine_score = fuzz.token_sort_ratio(search_normalized, row_wine)
+        # token_set_ratio against combined catches partial matches across both columns
+        combined_score = fuzz.token_set_ratio(search_normalized, row_combined)
+
+        best = max(wine_score, combined_score)
+
+        # Length-ratio tiebreaker: prefer matches where the candidate covers more of the
+        # search terms (avoids "rose" matching "j t rose" over "j t rose" matching "j t rose")
+        search_len = len(search_normalized)
+        candidate_len = max(len(row_wine), 1)
+        length_ratio = min(candidate_len, search_len) / max(candidate_len, search_len)
+        # Blend: 90% fuzzy score + 10% length similarity
+        best = best * 0.9 + length_ratio * 100 * 0.1
+
+        # Boost for vintage match
+        if vintage_req and str(row.get("vintage", "")).strip() == vintage_req:
+            best += 5
+
+        if best >= WINE_MATCH_THRESHOLD:
+            scored.append((best, row))
+
+    if not scored:
+        return []
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    best_match = scored[0]
+
+    logger.info(
+        "Fallback wine-name search matched '%s' -> %s / %s (score=%d)",
+        search_terms,
+        best_match[1].get("producer_name", "?"),
+        best_match[1].get("wine_name", "?"),
+        best_match[0],
+    )
+
+    # Return single best match
+    return [best_match[1]]
 
 
 def _placeholder(req: dict) -> dict:
